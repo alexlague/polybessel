@@ -3,7 +3,10 @@ cosmo_model.py
 ==============
 
 Radial kernels of the form used in spherical Fourier-Bessel analyses, built
-from the Bessel-product tables of bessel_product_kernels.py.
+from tables of Bessel-product integrals. By default the tables come from
+fast_bessel_products.BesselProductSolver (Gauss-Legendre, Chebyshev-Legendre
+and endpoint methods, chosen per (k, q) pair); the earlier backends
+(bpk.compute_tables with a transform, GaussLegendreTables) still work.
 
 A kernel is a sum of terms,
 
@@ -60,18 +63,34 @@ Typical use
     import bessel_product_kernels as bpk
     import cosmo_model as cm
 
-    weights = {"b": bpk.PiecewisePolynomial.fit(S_b, edges, degree=5),
-               "f": bpk.PiecewisePolynomial.fit(S_f, edges, degree=5),
-               "jac": bpk.PiecewisePolynomial.fit(cm.jacobian_weight_function(R, f, D), edges, degree=7)}
-    transform = DenseChebyshevLegendreTransform(m_pts)
-    W = cm.compute_kernels([cm.monopole_rsd_kernel()], ks, qs, weights, transform)
-    W["monopole_rsd"]          # array (len(ks), len(qs), m_pts)
+    # cubic pieces on many sub-intervals (all weights on the same edges)
+    weights = {"b": bpk.PiecewisePolynomial.fit(S_b, edges, degree=3),
+               "f": bpk.PiecewisePolynomial.fit(S_f, edges, degree=3),
+               "jac": bpk.PiecewisePolynomial.fit(cm.jacobian_weight_function(R, f, D), edges, degree=3)}
+    W = cm.compute_kernels([cm.monopole_rsd_kernel()], ks, qs, weights, n_ell=l_max + 3)
+    W["monopole_rsd"]          # array (len(ks), len(qs), n_ell)
 
-Power-spectrum multipoles (Eq. 6), even and odd L, all tables in one pass:
+Power-spectrum multipoles (Eq. 6), even and odd L, all tables in one pass
+(`None` in place of a transform selects the fast solver):
 
     P = cm.compute_multipoles(cm.monopole_rsd_kernel(), [0, 1, 2, 3, 4], ks, qs, weights,
-                              transform, q_weights, P_lin(qs), l_max, I22=I22)
+                              None, q_weights, P_lin(qs), l_max, I22=I22)
     P[2]                       # real array over ks;  P[1], P[3] are purely imaginary
+
+Repeated evaluations on the same grid (e.g. the weights change with the
+cosmology): build the table backend once and pass it on every call. Its
+precomputation depends only on ks, qs, the edges and the orders:
+
+    tables = cm.fast_tables(ks, qs, weights, n_ell=l_max + 4 + 3, max_shift=4 + 2)
+    P = cm.compute_multipoles(kernel, [0, 2, 4], ks, qs, weights, None, q_weights, P_q, l_max,
+                              tables_function=tables)
+
+n_ell must be at least l_max + L + 3 and max_shift at least L + 2 for the
+largest multipole L (kernels with second derivatives). The earlier Chebyshev
+backend is still selected by passing a transform:
+
+    transform = DenseChebyshevLegendreTransform(m_pts)
+    W = cm.compute_kernels([cm.monopole_rsd_kernel()], ks, qs, weights, transform)
 
 For a cross-spectrum (e.g. galaxies x radial velocities) pass the second
 field's kernel as `cross_kernel`; `kernel` is the field carrying the shifted
@@ -84,6 +103,7 @@ from typing import Callable, Optional
 import numpy as np
 
 import bessel_product_kernels as bpk
+import fast_bessel_products as fbp
 
 
 # ---------------------------------------------------------------------------
@@ -529,7 +549,8 @@ def power_spectrum_multipole(W_diagonal, V, q_weights, P_q, L, l_max, I22=None):
     """
     W_used, V_used = W_diagonal[..., :l_max + 1], V[..., :l_max + 1]
     if np.isnan(W_used).any() or np.isnan(V_used).any():
-        raise ValueError("NaN in the kernels below l_max: increase m_pts to at least l_max + L + 3")
+        raise ValueError("NaN in the kernels below l_max: increase n_ell (m_pts of a transform) "
+                         "to at least l_max + L + 3")
     ell = np.arange(l_max + 1)
     total = np.einsum("q,kql,kql,l->k", q_weights * P_q, W_used, V_used, 2 * ell + 1)
     result = multipole_phase(L) * 4 * np.pi * (2 * L + 1) * total
@@ -537,9 +558,14 @@ def power_spectrum_multipole(W_diagonal, V, q_weights, P_q, L, l_max, I22=None):
 
 
 def compute_multipoles(kernel, multipoles, ks, qs, weights, transform, q_weights, P_q,
-                       l_max, I22=None, cross_kernel=None, tables_function=None):
+                       l_max, I22=None, cross_kernel=None, tables_function=None, n_ell=None):
     """
     P_L(k) for every L in `multipoles`, with all tables computed in one pass.
+
+    transform    : None for the fast solver (default backend), or a Chebyshev-Legendre
+                   transform for the earlier bpk.compute_tables backend.
+    n_ell        : number of orders computed by the fast solver; default
+                   l_max + max(multipoles) + 3. Ignored by the other backends.
 
     kernel       : W^ℓ_ℓ of the field carrying the shifted index a (X): the field
                    weighted by L_L(k̂·x̂) in the Yamamoto estimator, F_L[X](k) F_0[Y](-k).
@@ -552,8 +578,10 @@ def compute_multipoles(kernel, multipoles, ks, qs, weights, transform, q_weights
     """
     diagonal = cross_kernel or kernel
     partners = {L: multipole_partner_kernel(kernel, L) for L in multipoles}
+    if n_ell is None:
+        n_ell = l_max + max(multipoles) + 3
     W = compute_kernels([diagonal, *partners.values()], ks, qs, weights, transform,
-                        tables_function=tables_function)
+                        tables_function=tables_function, n_ell=n_ell)
     return {L: power_spectrum_multipole(W[diagonal.name], W[partner.name], q_weights, P_q,
                                         L, l_max, I22)
             for L, partner in partners.items()}
@@ -563,22 +591,56 @@ def compute_multipoles(kernel, multipoles, ks, qs, weights, transform, q_weights
 # One call: tables for all kernels, then the kernels
 # ---------------------------------------------------------------------------
 
-def compute_kernels(kernels, ks, qs, weights, transform, return_tables=False, tables_function=None):
+def fast_tables(ks, qs, weights, n_ell, max_shift, **solver_options):
+    """
+    Table backend built on fast_bessel_products.BesselProductSolver, for use as
+    `tables_function=` in compute_kernels and compute_multipoles.
+
+    ks, qs    : the wavenumber grids of the later calls.
+    weights   : {name: bpk.PiecewisePolynomial}; only their common edges are
+                used here, so later calls may pass different weights on the
+                same edges (e.g. another cosmology).
+    n_ell     : number of orders l = 0 ... n_ell - 1 in the tables.
+    max_shift : largest |N| = |q_shift - k_shift| that will be requested
+                (L + 2 for multipoles up to L of a kernel with j_ℓ'').
+    solver_options : passed to BesselProductSolver (k_gl, k_endpoint, gl_memory, ...).
+
+    Returns a callable (ks, qs, weights, requests) -> tables; its `.solver`
+    attribute is the solver (`.solver.describe()` shows how the grid is split).
+    """
+    edges = bpk._check_shared_edges(weights)
+    solver = fbp.BesselProductSolver(ks, qs, n_ell - 1, edges=edges, max_shift=max_shift, **solver_options)
+
+    def tables_function(ks, qs, weights, requests):
+        return solver.tables_function(ks, qs, weights, requests)
+    tables_function.solver = solver
+    return tables_function
+
+
+def compute_kernels(kernels, ks, qs, weights, transform=None, return_tables=False, tables_function=None,
+                    n_ell=None):
     """
     Evaluate several RadialKernel objects on the (ks, qs, ℓ) grid.
 
     All tables needed by all kernels are computed in a single pass, so shared
-    weights, powers, edges and |N| are reused.
+    weights, powers, edges and |N| are reused. The table backend is, in order:
 
-    tables_function : optional callable (ks, qs, weights, requests) -> tables,
-                      used instead of bpk.compute_tables (then `transform` is
-                      ignored and may be None). E.g. a
-                      gauss_legendre_tables.GaussLegendreTables built for ks, qs.
+    tables_function : a callable (ks, qs, weights, requests) -> tables, e.g.
+                      from `fast_tables` (built once, reused between calls) or a
+                      gauss_legendre_tables.GaussLegendreTables for ks, qs;
+    transform       : a Chebyshev-Legendre transform -> bpk.compute_tables;
+    neither         : the fast solver, built here for `n_ell` orders (required).
 
     Returns {kernel.name: array (len(ks), len(qs), n_ell)},
     and the tables as a second value if return_tables is True.
     """
     requests = sorted({key for kernel in kernels for key in kernel.required_tables()})
+    if tables_function is None and transform is None:
+        if n_ell is None:
+            raise ValueError("give n_ell (number of orders) for the fast solver, or a transform, "
+                             "or a tables_function")
+        used = {name: weights[name] for name, _, _ in requests}
+        tables_function = fast_tables(ks, qs, used, n_ell, max(abs(N) for _, _, N in requests))
     if tables_function is None:
         tables = bpk.compute_tables(ks, qs, weights, requests, transform)
     else:
